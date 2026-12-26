@@ -1,0 +1,27 @@
+name: Package v0.1.31 for macOS
+
+on:
+  push:
+    branches: ['build/v0.1.31-macos']
+
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 02692dec0e02584bd546eeebc8a91b333cb10b65
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doubao-desktop-studio-macos
+          if-no-files-found: error
+          path: |
+            release/current/*.dmg
+            release/current/*.zip
+            release/current/SHA256SUMS.txt
