@@ -1,8 +1,16 @@
-name: Package v0.1.31 for macOS
+name: Package and publish v0.1.31
 
 on:
   push:
     branches: ['build/v0.1.31-macos']
+
+concurrency:
+  group: release-v0.1.31
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   package:
@@ -25,3 +33,67 @@ jobs:
             release/current/*.dmg
             release/current/*.zip
             release/current/SHA256SUMS.txt
+
+  stage-windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: doubao-desktop-studio-windows
+          path: artifacts/doubao-desktop-studio-windows
+          github-token: ${{ github.token }}
+          run-id: 51955358522
+      - run: python3 .github/verify-v0.1.31.py artifacts windows
+      - name: Upload verified Windows packages to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view v0.1.31 --json isDraft --jq .isDraft)" = true
+          gh release upload v0.1.31 artifacts/upload/*.exe artifacts/upload/*.zip --clobber
+
+  publish:
+    needs: [package, stage-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: doubao-desktop-studio-windows
+          path: artifacts/doubao-desktop-studio-windows
+          github-token: ${{ github.token }}
+          run-id: 51955358522
+      - uses: actions/download-artifact@v4
+        with:
+          name: doubao-desktop-studio-macos
+          path: artifacts/doubao-desktop-studio-macos
+      - run: python3 .github/verify-v0.1.31.py artifacts
+      - name: Upload verified Mac packages and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git ls-remote origin refs/tags/v0.1.31 | cut -f1)" = 02692dec0e02584bd546eeebc8a91b333cb10b65
+          test "$(gh release view v0.1.31 --json isDraft --jq .isDraft)" = true
+          gh release upload v0.1.31 artifacts/upload/*-macos-* artifacts/upload/SHA256SUMS.txt --clobber
+          gh api repos/jujuran/doubao-desktop-studio/releases/498456115/assets > artifacts/release-assets.json
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          root = Path("artifacts")
+          manifest = root / "upload" / "SHA256SUMS.txt"
+          checksums = dict(line.split("  ", 1)[::-1] for line in manifest.read_text().splitlines())
+          checksums[manifest.name] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+          assets = {entry["name"]: entry for entry in json.loads((root / "release-assets.json").read_text())}
+          assert set(assets) == set(checksums), set(assets)
+          for name, digest in checksums.items():
+              assert assets[name]["state"] == "uploaded", name
+              assert assets[name]["digest"] == "sha256:" + digest.lower(), name
+          PY
+          gh release edit v0.1.31 --draft=false --latest
