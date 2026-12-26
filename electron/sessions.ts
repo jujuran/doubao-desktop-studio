@@ -1,6 +1,6 @@
-import { BrowserWindow, clipboard, session } from "electron";
+import { BrowserWindow, clipboard, nativeImage, session } from "electron";
 import type { DownloadItem, Event } from "electron";
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { Account } from "./contracts.js";
 import { extractDoubaoIdentity, type DoubaoIdentity } from "./identity.js";
@@ -8,27 +8,35 @@ import {
   compareDoubaoVideoSettings,
   concreteDuration,
   doubaoAspectRatio,
+  doubaoConversationId,
   durationToSliderValue,
-  isDoubaoVideoModeActive,
+  isDoubaoCreationPage,
   normalizeComposerText,
+  newDoubaoAssistantReply,
   normalizedModelName,
   parseDoubaoImageAspectText,
   parseDoubaoVideoParameterText,
   parseExpectedVideoWaitMinutes,
+  videoGenerationInProgress,
   videoSourceHasWatermark,
-  type DoubaoVideoModeSnapshot,
+  videoConfirmationKind,
+  type DoubaoAssistantReply,
   type DoubaoVideoSettings
 } from "../src/doubao-video.js";
 import { appendImageReferenceConstraint } from "../src/prompt-compose.js";
 import {
+  completedImageUrls,
   imageReplyText,
   newGeneratedImageUrls,
+  stableImageUrl,
   type DoubaoImageCandidateSnapshot
 } from "../src/doubao-image.js";
 import { detectDoubaoRejection, refusalFailureMessage } from "../src/doubao-rejection.js";
+import { inspectCreationTabs, type CreationTabs } from "./creation-tabs.js";
 
 const DOUBAO_HOME = "https://www.doubao.com/";
 const DOUBAO_CHAT = "https://www.doubao.com/chat/";
+const DOUBAO_CREATION = new URL("create-image", DOUBAO_CHAT).href;
 const DOUBAO_ACCOUNT_INFO = "/passport/account/info/v2/?aid=497858&account_sdk_source=web&sdk_version=2.2.11-doubao.0&device_platform=web";
 const LOGIN_CHECK_INTERVAL = 10_000;
 const HEALTH_CHECK_INTERVAL = 5 * 60_000;
@@ -61,6 +69,7 @@ export interface GenerationMonitorOptions {
   generationIndex: number;
   autoClick: boolean;
   imageAspectRatio?: string;
+  expectedReferenceCount?: number;
   videoSettings?: DoubaoVideoSettings;
   expectsFirstFrame?: boolean;
   retryRejected?: boolean;
@@ -88,6 +97,7 @@ class GenerationRejectedError extends Error {
 
 export class AccountSessionManager {
   private readonly windows = new Map<string, BrowserWindow>();
+  private readonly windowLoads = new WeakMap<BrowserWindow, Promise<void>>();
   private readonly monitors = new Map<string, MonitorState>();
   private maxActiveWindows = 3;
 
@@ -119,7 +129,7 @@ export class AccountSessionManager {
         existing.show();
         existing.focus();
       }
-      if (route !== "home") void existing.loadURL(routeUrl(route));
+      if (route !== "home") this.loadAccountPage(existing, route);
       this.scheduleMonitor(account, existing, 250);
       return existing;
     }
@@ -144,7 +154,7 @@ export class AccountSessionManager {
         nodeIntegration: false,
         sandbox: true,
         webSecurity: true,
-        backgroundThrottling: true,
+        backgroundThrottling: false,
         spellcheck: false
       }
     });
@@ -173,8 +183,15 @@ export class AccountSessionManager {
       route,
       visible
     });
-    void win.loadURL(routeUrl(route));
+    this.loadAccountPage(win, route);
     return win;
+  }
+
+  private loadAccountPage(win: BrowserWindow, route: "home" | "chat" | "image" | "video") {
+    const load = win.loadURL(routeUrl(route));
+    this.windowLoads.set(win, load);
+    // Preparation awaits this same promise. Opening an account on its own has no caller awaiting it.
+    void load.catch(() => undefined);
   }
 
   async prepare(
@@ -190,7 +207,27 @@ export class AccountSessionManager {
     let preparedPrompt = prompt;
     onProgress?.({ stage: route, state: "running", step: route === "video" ? "打开视频页" : "打开生图页" });
     const win = this.open(account, route, true);
-    await waitForLoad(win);
+    try {
+      await this.windowLoads.get(win);
+    } catch (error) {
+      this.events.onDiagnostic("warn", "ai_creation_navigation", {
+        accountId: shortAccountId(account.id), route, requestedUrl: DOUBAO_CREATION,
+        actualUrl: win.isDestroyed() ? "" : diagnosticUrl(win.webContents.getURL()), result: "load_failed"
+      });
+      throw error;
+    }
+    const actualUrl = win.webContents.getURL();
+    const onCreationPage = isCreationPage(actualUrl);
+    this.events.onDiagnostic(onCreationPage ? "info" : "warn", "ai_creation_navigation", {
+      accountId: shortAccountId(account.id), route, requestedUrl: DOUBAO_CREATION,
+      actualUrl: diagnosticUrl(actualUrl), result: onCreationPage ? "arrived" : "unexpected_url"
+    });
+    const logCreationTabs = (details: Record<string, unknown>) => this.events.onDiagnostic("warn", "ai_creation_tab_dom", {
+      accountId: shortAccountId(account.id), route, ...details
+    });
+    if (!onCreationPage) {
+      throw new Error(`豆包未进入「AI 创作」，实际停在 ${diagnosticUrl(actualUrl) || "未知页面"}`);
+    }
     if (route === "video") {
       if (!videoSettings) throw new Error("缺少视频模型、比例和时长设置");
       const run = <T>(step: string, operation: () => Promise<T>) => runVideoStep(
@@ -202,7 +239,7 @@ export class AccountSessionManager {
         onProgress?.({ stage: "video", state: "running", step });
         return run(step, operation);
       };
-      await runWithProgress("进入视频生成", () => enterVideoGeneration(win));
+      await runWithProgress("进入视频生成", () => enterCreationMode(win, "video", logCreationTabs));
       await runWithProgress("设置模型、比例和时长", () => applyVideoSettings(win, videoSettings));
       if (attachmentPath) {
         const previousThumbnailCount = await runWithProgress("上传首帧", () => attachFirstFrame(win, attachmentPath));
@@ -225,7 +262,7 @@ export class AccountSessionManager {
     } else {
       if (!imageAspectRatio) throw new Error("缺少生图画幅设置");
       onProgress?.({ stage: "image", state: "running", step: "进入图像生成" });
-      await runImageStep("进入图像生成", prompt, () => enterImageGeneration(win), (level, event, details) => {
+      await runImageStep("进入图像生成", prompt, () => enterCreationMode(win, "image", logCreationTabs), (level, event, details) => {
         this.events.onDiagnostic(level, event, { accountId: shortAccountId(account.id), step: "进入图像生成", ...details });
       });
       onProgress?.({ stage: "image", state: "running", step: "设置图片比例" });
@@ -267,18 +304,24 @@ export class AccountSessionManager {
     let completed: GenerationSnapshot;
     while (true) {
       try {
-        if (shouldSubmitRetry) {
+        if (shouldSubmitRetry && options.route === "image") {
           options.onProgress?.("waiting", refusalCount ? `重试豆包拒绝生成（累计 ${refusalCount} 次）` : "重试豆包拒绝生成");
           if (!await retryRejectedGeneration(win, options.prompt)) throw new Error("没有找到“重新生成”按钮，也未能重新发送提示词");
-        } else if (options.autoClick) {
+        } else if (options.autoClick || shouldSubmitRetry) {
           options.onProgress?.("waiting", "自动点击生成");
+          await dismissKnownPromos(win);
           await verifyBeforeSubmit(win, options);
-          if (!await clickGenerateButton(win)) throw new Error("生成前核对已通过，但没有找到可点击的生成按钮");
+          if (!await clickGenerateButton(win, options.videoSettings?.model)) {
+            throw new Error("生成前核对已通过，但没有找到输入框的可点击提交按钮");
+          }
+          if (options.route === "video") options.onProgress?.("waiting", "已提交，等待豆包进入对话");
         } else {
           options.onProgress?.("waiting", "等待你在豆包点击生成");
         }
         const started = options.route === "video"
-          ? await waitForVideoGenerationStart(win, baseline, options.autoClick || shouldSubmitRetry, options.onProgress)
+          ? await waitForVideoGenerationStart(win, baseline, options, options.autoClick || shouldSubmitRetry, (event, details) => {
+            this.events.onDiagnostic("info", event, { accountId: shortAccountId(account.id), ...details });
+          })
           : await waitForGenerationStart(win, baseline, options.route, 30 * 60_000, options.shouldCancel);
         if (!started) throw new Error("等待手动点击生成超时，请重新打开任务");
         options.onProgress?.("started", options.route === "image" ? "生图中" : "视频生成中");
@@ -303,9 +346,9 @@ export class AccountSessionManager {
           accountId: shortAccountId(account.id),
           route: options.route,
           refusalCount,
-          responseText: error.responseText
+          responseLength: error.responseText.length
         });
-        if (!options.autoClick || automaticRetries >= 2) {
+        if (options.route === "video" || !options.autoClick || automaticRetries >= 2) {
           throw new Error(refusalFailureMessage(error.responseText, refusalCount));
         }
         automaticRetries += 1;
@@ -320,29 +363,36 @@ export class AccountSessionManager {
     if (options.route === "image") {
       const results: DownloadedGenerationCandidate[] = [];
       for (let index = 0; index < completed.imageUrls.length; index += 1) {
-        const sourceUrl = completed.imageUrls[index];
-        const response = await win.webContents.session.fetch(sourceUrl);
-        if (!response.ok) throw new Error(`候选图下载失败：HTTP ${response.status}`);
-        const contentType = response.headers.get("content-type") || "";
-        const extension = contentType.includes("png") || /\.png(?:\?|$)/i.test(sourceUrl) ? ".png" : ".jpg";
-        const filePath = uniqueDownloadPath(path.join(options.outputFolder, `${options.baseName}_候选${index + 1}${extension}`));
-        writeFileSync(filePath, Buffer.from(await response.arrayBuffer()));
-        results.push({ sourceUrl, filePath, hasWatermark: false });
+        if (options.shouldCancel?.()) throw new Error("已取消重新生图");
+        const result = await downloadOfficialImage(win, completed.imageUrls[index], options.outputFolder,
+          `${options.baseName}_候选${index + 1}`, details =>
+            this.events.onDiagnostic("warn", "image_candidate_click_blocked", {
+              accountId: shortAccountId(account.id), candidateIndex: index + 1, ...details
+            }));
+        results.push(result.item);
+        this.events.onDiagnostic("info", "image_official_download_completed", {
+          accountId: shortAccountId(account.id), candidateIndex: index + 1,
+          width: result.width, height: result.height, hasWatermark: result.item.hasWatermark
+        });
       }
       return { items: results, refusalCount };
     }
-    return { items: [await downloadOfficialOriginal(
-      win,
-      options.outputFolder,
-      options.baseName,
-      (level, event, details) => this.events.onDiagnostic(level, event, {
-        accountId: shortAccountId(account.id),
-        ...details
-      })
-    )], refusalCount };
+    await delay(4_000);
+    let item: DownloadedGenerationCandidate;
+    try {
+      item = await this.downloadLatestVideo(account, options.outputFolder, options.baseName, "automatic");
+    } catch (error) {
+      if (win.isDestroyed() || this.windows.get(account.id) !== win) throw error;
+      this.events.onDiagnostic("warn", "video_download_auto_recheck", {
+        accountId: shortAccountId(account.id), message: errorMessage(error)
+      });
+      await delay(3_000);
+      item = await this.downloadLatestVideo(account, options.outputFolder, options.baseName, "automatic_recheck");
+    }
+    return { items: [item], refusalCount };
   }
 
-  async downloadLatestVideo(account: Account, outputFolder: string, baseName: string) {
+  async downloadLatestVideo(account: Account, outputFolder: string, baseName: string, trigger = "manual_recheck") {
     const win = this.windows.get(account.id);
     if (!win || win.isDestroyed()) throw new Error("请先打开账号对应的豆包对话，再重新检查下载");
     return downloadOfficialOriginal(
@@ -351,7 +401,7 @@ export class AccountSessionManager {
       baseName,
       (level, event, details) => this.events.onDiagnostic(level, event, {
         accountId: shortAccountId(account.id),
-        trigger: "manual_recheck",
+        trigger,
         ...details
       })
     );
@@ -477,100 +527,123 @@ async function runImageStep<T>(
   }
 }
 
-async function enterImageGeneration(win: BrowserWindow) {
-  const active = async () => {
-    const snapshot = await win.webContents.executeJavaScript(`
-      (() => {
-        const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-        const texts = Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [tabindex], [class*="select" i], [class*="trigger" i]')).filter(visible).map(element => (element.textContent || '').replace(/\\s+/g, ' ').trim());
-        const selectedImageTab = Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"], [data-testid="creation-skill-switch-tab-image"][data-state="active"]')).filter(visible).some(element => (element.textContent || '').replace(/\\s+/g, '').trim() === '图像');
-        return { texts, selectedImageTab };
-      })()
-    `, true) as { texts: string[]; selectedImageTab: boolean };
-    const hasMode = snapshot.selectedImageTab || snapshot.texts.some((value) => /^图像生成(?:[×✕✖xX])?$/.test(value.replace(/\s+/g, "")));
-    const hasModel = snapshot.texts.some((value) => /Seedream/i.test(value));
-    const hasAspect = snapshot.texts.some((value) => parseDoubaoImageAspectText(value) !== null);
-    return hasMode && hasModel && hasAspect;
-  };
-  if (await active()) return;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await dismissDesktopDownloadPrompt(win);
-    let clicked = await clickVisibleText(win, ["图像生成"], true);
-    if (!clicked) clicked = await enterGenerationViaSkillMenu(win, "图像生成");
-    if (!clicked) {
-      if (await clickVisibleText(win, ["AI 创作"], true)) {
-        await delay(700);
-        await clickVisibleText(win, ["图像"], true);
-      }
-    }
-    if (await waitUntil(active, 5_000, 350)) return;
-    await delay(500);
-  }
-  throw new Error("这个账号的豆包界面找不到图像生成入口（已尝试快捷入口、“技能”菜单和 AI 创作）");
-}
+type ImageAspectCandidate = { text: string; x: number; y: number };
 
 async function applyImageAspectRatio(win: BrowserWindow, aspectRatio: string) {
   const expected = doubaoAspectRatio(aspectRatio);
-  const controlReady = await waitUntil(async () => Boolean(await findImageAspectControl(win)), 12_000, 350);
-  if (!controlReady) {
-    const candidates = await readImageAspectCandidates(win);
-    throw new Error(`等待图片比例选择器超时（页面候选：${candidates.join("/") || "未识别"}）`);
-  }
-  const initial = await readImageAspectRatio(win);
-  if (doubaoAspectRatio(initial) === expected) return;
+  await waitUntil(async () => Boolean(await findImageAspectControl(win)), 12_000, 350);
   const control = await findImageAspectControl(win);
-  if (!control) throw new Error(`没有找到图片比例选择器；当前回读为 ${initial || "未识别"}`);
-  await clickPoint(win, control.x, control.y);
-  const optionReady = await waitUntil(() => hasVisibleText(win, [expected], true), 4_000, 250);
-  if (!optionReady) throw new Error(`图片比例菜单未打开，或没有找到 ${expected}`);
-  if (!await clickVisibleText(win, [expected], true)) throw new Error(`图片比例 ${expected} 点击失败`);
-  const applied = await waitUntil(async () => doubaoAspectRatio(await readImageAspectRatio(win)) === expected, 4_000, 250);
-  if (!applied) {
-    const actual = await readImageAspectRatio(win);
-    throw new Error(`图片比例设置后仍为 ${actual || "未识别"}，应为 ${expected}`);
+  if (!control) {
+    const candidates = await readImageAspectCandidates(win);
+    throw new Error(`等待图片比例选择器超时（页面候选：${candidates.map(item => item.text).join("/") || "未识别"}）`);
+  }
+  if (control.ratio === expected) return;
+  await readImageAspectCandidates(win, "before-menu");
+  try {
+    await clickPoint(win, control.x, control.y);
+    const clicked = await waitUntil(async () => {
+      const options = await readImageAspectCandidates(win, "menu");
+      const option = options.find(item => (parseDoubaoImageAspectText(item.text) ?? item.text) === expected);
+      if (!option) return false;
+      await clickPoint(win, option.x, option.y);
+      return true;
+    }, 4_000, 250);
+    if (!clicked) throw new Error(`图片比例菜单未打开，或没有找到 ${expected}`);
+    const applied = await waitUntil(async () => await readImageAspectRatio(win) === expected, 4_000, 250);
+    if (!applied) {
+      const actual = await readImageAspectRatio(win);
+      throw new Error(`图片比例设置后仍为 ${actual || "未识别"}，应为 ${expected}`);
+    }
+    if ((await readImageAspectCandidates(win, "menu")).some(item =>
+      item.text === "自动" || parseDoubaoImageAspectText(item.text) !== null)) {
+      const trigger = await findImageAspectControl(win);
+      if (trigger) await clickPoint(win, trigger.x, trigger.y);
+    }
+  } finally {
+    if (!win.isDestroyed()) await win.webContents.executeJavaScript("delete window.__studioImageRatioBaseline").catch(() => undefined);
   }
 }
 
-async function findImageAspectControl(win: BrowserWindow) {
-  const candidates = await win.webContents.executeJavaScript(`
-    (() => {
-      const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      return Array.from(document.querySelectorAll('body *'))
-        .filter(element => visible(element) && (element.textContent || '').includes('比例'))
-        .map(element => {
-          const rect = element.getBoundingClientRect();
-          return { text: (element.textContent || '').trim(), x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), area: rect.width * rect.height };
-        });
-    })()
-  `, true) as Array<{ text: string; x: number; y: number; area: number }>;
-  return candidates
-    .filter((candidate) => parseDoubaoImageAspectText(candidate.text) !== null)
-    .sort((a, b) => a.area - b.area)[0] || null;
+async function findImageAspectControl(win: BrowserWindow): Promise<(ImageAspectCandidate & { ratio: string }) | null> {
+  for (const candidate of await readImageAspectCandidates(win)) {
+    const ratio = parseDoubaoImageAspectText(candidate.text);
+    if (ratio) return { ...candidate, ratio };
+  }
+  return null;
 }
 
 async function readImageAspectRatio(win: BrowserWindow) {
-  const texts = await readImageAspectCandidates(win);
-  return texts.map(parseDoubaoImageAspectText).find((value) => value !== null) || "";
+  return (await findImageAspectControl(win))?.ratio ?? "";
 }
 
-async function readImageAspectCandidates(win: BrowserWindow) {
+async function readImageAspectCandidates(win: BrowserWindow, mode: "toolbar" | "before-menu" | "menu" = "toolbar") {
   return win.webContents.executeJavaScript(`
     (() => {
-      const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      return Array.from(document.querySelectorAll('body *'))
-        .filter(element => visible(element) && (element.textContent || '').includes('比例'))
-        .map(element => (element.textContent || '').trim())
-        .filter((value, index, values) => value.length <= 40 && values.indexOf(value) === index)
-        .slice(0, 12);
+      const mode = ${JSON.stringify(mode)};
+      const visible = element => {
+        const r = element.getBoundingClientRect(), s = getComputedStyle(element);
+        return r.width > 0 && r.height > 0 && s.visibility === 'visible' && s.display !== 'none';
+      };
+      const editors = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'))
+        .filter(element => visible(element) && element.getBoundingClientRect().width > 120);
+      const composer = editors.find(element => [
+        element.getAttribute('placeholder'), element.getAttribute('data-placeholder'),
+        element.querySelector('[data-placeholder]')?.getAttribute('data-placeholder')
+      ].some(label => /描述.{0,12}(图像|图片)/.test(label || ''))) || editors[0];
+      if (!composer) return [];
+      const editor = composer.getBoundingClientRect();
+      const controlSelector = 'button, [role="button"], [role="option"], [role="menuitem"], [aria-haspopup]';
+      const elements = Array.from(document.querySelectorAll(controlSelector + ', [tabindex="0"], div, span')).filter(visible);
+      if (mode === 'before-menu') {
+        window.__studioImageRatioBaseline = new WeakSet(elements);
+        return [];
+      }
+      const isToolbar = mode === 'toolbar';
+      const seen = new Set();
+      const candidates = [];
+      for (const element of elements) {
+        const button = element.closest(controlSelector) || element;
+        if (seen.has(button) || !visible(button)) continue;
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+        const text = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').trim();
+        if (!text || text.length > 40 || rect.width > 240 || rect.height > 110) continue;
+        if (x < editor.left - 56 || x > editor.right + 56) continue;
+        const popup = button.closest('[role="menu"], [role="listbox"], [role="option"], [role="menuitem"], [data-popper-placement], [data-side][data-state="open"]');
+        const inToolbar = y >= editor.bottom - 32 && y <= editor.bottom + 120;
+        if (isToolbar && (!inToolbar || popup || (window.__studioImageRatioBaseline && !window.__studioImageRatioBaseline.has(button)
+          && !button.closest('#input-engine-container')))) continue;
+        if (mode === 'menu' && (!window.__studioImageRatioBaseline || window.__studioImageRatioBaseline.has(button))) continue;
+        if (!button.contains(document.elementFromPoint(x, y))) continue;
+        seen.add(button);
+        const score = isToolbar
+          ? (button.matches(controlSelector) ? 30 : 0) + (/比例/.test(text) ? 20 : 0)
+            + (button.matches('[aria-haspopup]') ? 30 : 0) - Math.abs(y - editor.bottom) / 10
+          : (popup ? 30 : 0) + (button.matches(controlSelector) ? 15 : 0);
+        candidates.push({ text, x, y, score });
+      }
+      return candidates.sort((a, b) => b.score - a.score);
     })()
-  `, true) as Promise<string[]>;
+  `, true) as Promise<ImageAspectCandidate[]>;
 }
 
 function routeUrl(route: "home" | "chat" | "image" | "video") {
   if (route === "chat") return DOUBAO_CHAT;
-  if (route === "image") return DOUBAO_HOME;
-  if (route === "video") return DOUBAO_HOME;
+  if (route === "image" || route === "video") return DOUBAO_CREATION;
   return DOUBAO_HOME;
+}
+
+function isCreationPage(value: string) {
+  return isDoubaoCreationPage(value);
+}
+
+function diagnosticUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.origin + url.pathname;
+  } catch {
+    return "";
+  }
 }
 
 async function runVideoStep<T>(
@@ -617,116 +690,65 @@ async function attachReferenceImages(win: BrowserWindow, filePaths: string[]) {
   }
 }
 
-async function enterVideoGeneration(win: BrowserWindow) {
-  if (await isVideoGenerationActive(win)) return;
-  const ready = await waitUntil(() => isVideoHomeReady(win), 15_000, 400);
-  if (!ready) throw new Error("豆包新对话页加载超时，没有出现技能入口或输入框");
-  await dismissDesktopDownloadPrompt(win);
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    if (await isVideoGenerationActive(win)) return;
-    let clicked = await clickVisibleText(win, ["视频生成"], true)
-      || await clickVisibleText(win, ["视频生成"], false);
-    if (!clicked) {
-      await clickVisibleText(win, ["更多技能", "更多"], true)
-        || await clickVisibleText(win, ["更多技能", "更多"], false);
-      await delay(500);
-      clicked = await clickVisibleText(win, ["视频生成"], true)
-        || await clickVisibleText(win, ["视频生成"], false);
-    }
-    if (!clicked) clicked = await enterGenerationViaSkillMenu(win, "视频生成");
-    if (clicked && await waitUntil(() => isVideoGenerationActive(win), 5_000, 350)) return;
-    if (await enterAiCreationVideo(win)) return;
-    await delay(700);
+async function enterCreationMode(win: BrowserWindow, mode: "image" | "video", logDom: (details: Record<string, unknown>) => void) {
+  const label = mode === "image" ? "图像" : "视频";
+  await dismissKnownPromos(win);
+
+  let tabs = await readCreationTabs(win, mode);
+  const imageReady = (state: CreationTabs) => mode === "image" && state.imagePlaceholder && state.hasSeedream;
+  if (!tabs.target && !imageReady(tabs)) {
+    await waitUntil(async () => {
+      if (!isCreationPage(win.webContents.getURL()) || win.webContents.isLoadingMainFrame()) return false;
+      tabs = await readCreationTabs(win, mode);
+      return Boolean(tabs.target) || imageReady(tabs);
+    }, 30_000, 350);
   }
-  const snapshot = await readVideoGenerationSnapshot(win);
-  throw new Error(`这个账号的豆包界面找不到视频生成入口（已尝试快捷入口、“更多”、“技能”菜单和 AI 创作；标签：${snapshot.modeLabels.join("/") || "未识别"}；输入提示：${snapshot.composerPlaceholders.join("/") || "未识别"}）`);
+  if (!tabs.target && !imageReady(tabs)) {
+    const snapshot = await readCreationTabs(win, mode, true).catch(() => undefined);
+    const actualUrl = diagnosticUrl(win.webContents.getURL());
+    logDom({ actualUrl, ...(snapshot?.diagnostics ?? { reason: "could_not_read_tab_snapshot" }) });
+    throw new Error(`等待「AI 创作 → ${label}」标签超时，当前页面：${actualUrl || "未知"}`);
+  }
+  if (tabs.target && !tabs.selected && !imageReady(tabs)) await clickPoint(win, tabs.target.x, tabs.target.y);
+
+  const ready = await waitUntil(async () => {
+    const snapshot = await readCreationTabs(win, mode);
+    if (!snapshot.target && !imageReady(snapshot)) return false;
+    if (mode === "image") {
+      return (snapshot.selected || snapshot.imagePlaceholder)
+        && snapshot.hasSeedream && Boolean(await findImageAspectControl(win));
+    }
+    const video = await readVideoSettings(win, true);
+    return (snapshot.selected || snapshot.videoPlaceholder) && /Seedance/i.test(video.model) && Boolean(video.aspectRatio && video.duration);
+  }, 12_000, 350);
+  if (!ready) {
+    const snapshot = await readCreationTabs(win, mode, true).catch(() => undefined);
+    logDom({ actualUrl: diagnosticUrl(win.webContents.getURL()), ...(snapshot?.diagnostics ?? { reason: "could_not_read_tab_snapshot" }) });
+    const candidates = mode === "image" ? (await readImageAspectCandidates(win)).slice(0, 10).map(item => item.text) : [];
+    const details = mode === "image" ? `（底栏候选：${candidates.join("/") || "未识别"}）` : "";
+    throw new Error(`「AI 创作 → ${label}」加载后未识别到模型或参数控件${details}`);
+  }
 }
 
-async function enterGenerationViaSkillMenu(win: BrowserWindow, target: "图像生成" | "视频生成") {
-  if (!await clickVisibleText(win, ["技能"], true)) return false;
-  await delay(500);
-  const menuReady = await waitUntil(() => hasVisibleText(win, [target], true), 4_000, 250);
-  if (!menuReady) return false;
-  const clicked = await clickVisibleText(win, [target], true) || await clickVisibleText(win, [target], false);
-  if (clicked) await delay(500);
-  return clicked;
-}
 
-async function dismissDesktopDownloadPrompt(win: BrowserWindow) {
-  if (await clickVisibleText(win, ["下次提醒我"], true)) await delay(300);
-}
-
-async function enterAiCreationVideo(win: BrowserWindow) {
-  await dismissDesktopDownloadPrompt(win);
-  if (!await clickVisibleText(win, ["AI 创作"], true)) return false;
-  await delay(900);
-  if (await isVideoGenerationActive(win)) return true;
-  const point = await win.webContents.executeJavaScript(`
-    (() => {
-      const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      const tabs = Array.from(document.querySelectorAll('[data-testid="creation-skill-switch-tab-video"], [role="tab"]')).filter(visible);
-      const target = tabs.find(element => (element.textContent || '').replace(/\s+/g, '').trim() === '视频');
-      if (!target) return null;
-      const rect = target.getBoundingClientRect();
-      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
-    })()
-  `, true) as { x: number; y: number } | null;
-  if (!point) return false;
-  await clickPoint(win, point.x, point.y);
-  return waitUntil(() => isVideoGenerationActive(win), 5_000, 350);
-}
-
-async function isVideoGenerationActive(win: BrowserWindow) {
-  return isDoubaoVideoModeActive(await readVideoGenerationSnapshot(win));
-}
-
-async function readVideoGenerationSnapshot(win: BrowserWindow) {
-  return win.webContents.executeJavaScript(`
-    (() => {
-      const visible = element => {
-        const rect = element.getBoundingClientRect();
-        const style = getComputedStyle(element);
-        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const text = element => (element.textContent || element.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
-      const modeLabels = Array.from(document.querySelectorAll('body *')).filter(element => {
-        if (!visible(element)) return false;
-        const normalized = text(element).replace(/\s+/g, '');
-        const selectedVideoTab = normalized === '视频' && element.matches('[role="tab"][aria-selected="true"], [data-testid="creation-skill-switch-tab-video"][data-state="active"]');
-        if (!/^视频生成(?:[×✕✖xX])?$/.test(normalized) && !selectedVideoTab) return false;
-        return !Array.from(element.children).some(child => text(child).replace(/\s+/g, '') === normalized);
-      }).map(text);
-      const composerPlaceholders = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'))
-        .filter(visible).map(element => element.getAttribute('placeholder') || element.getAttribute('data-placeholder') || '');
-      const controlTexts = Array.from(document.querySelectorAll('button, [role="button"], [tabindex], [class*="select" i], [class*="trigger" i]'))
-        .filter(visible).map(text);
-      return { modeLabels, composerPlaceholders, controlTexts };
-    })()
-  `, true) as Promise<DoubaoVideoModeSnapshot>;
-}
-
-async function isVideoHomeReady(win: BrowserWindow) {
-  return win.webContents.executeJavaScript(`
-    (() => {
-      if (document.readyState !== 'complete' && document.readyState !== 'interactive') return false;
-      const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      return Array.from(document.querySelectorAll('button, [role="button"]')).some(element => visible(element) && /视频生成|更多技能/.test(element.textContent || ''))
-        || Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some(visible);
-    })()
-  `, true) as Promise<boolean>;
+async function readCreationTabs(win: BrowserWindow, mode: "image" | "video", debug = false): Promise<CreationTabs> {
+  return win.webContents.executeJavaScript(
+    `(${inspectCreationTabs.toString()})(${JSON.stringify(mode)}, ${debug})`, true
+  ) as Promise<CreationTabs>;
 }
 
 async function applyVideoSettings(win: BrowserWindow, settings: DoubaoVideoSettings) {
   const initial = await readVideoSettings(win);
   if (normalizedModelName(initial.model) !== normalizedModelName(settings.model)) {
     if (!await clickVideoModelControl(win)) throw new Error("已进入视频生成，但没有找到模型选择器");
-    await delay(450);
-    if (!await clickVisibleText(win, [settings.model], false)) {
+    if (!await waitUntil(() => clickVideoModelOption(win, settings.model), 4_000, 300)) {
       throw new Error(`豆包当前账号无法选择 ${settings.model}；如模型带“升级”标记，请先确认会员权限`);
     }
-    await delay(600);
-    const selectedModel = await readVideoSettings(win);
-    if (normalizedModelName(selectedModel.model) !== normalizedModelName(settings.model)) {
+    let selectedModel = await readVideoSettings(win);
+    if (!await waitUntil(async () => {
+      selectedModel = await readVideoSettings(win);
+      return normalizedModelName(selectedModel.model) === normalizedModelName(settings.model);
+    }, 4_000, 250)) {
       throw new Error(`模型选择后回读失败：应为 ${settings.model}，页面为 ${selectedModel.model || "未识别"}`);
     }
   }
@@ -763,12 +785,46 @@ async function clickVideoModelControl(win: BrowserWindow) {
   const point = await win.webContents.executeJavaScript(`
     (() => {
       const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      const target = Array.from(document.querySelectorAll('button, [role="button"], [tabindex]'))
+      const target = Array.from(document.querySelectorAll('button, [role="button"], [tabindex], [class*="trigger" i]'))
         .filter(element => visible(element) && /Seedance/i.test(element.textContent || ''))
         .sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height - b.getBoundingClientRect().width * b.getBoundingClientRect().height)[0];
       if (!target) return null;
+      window.__studioModelMenuBaseline = new WeakSet(Array.from(document.querySelectorAll('div, button, li, [role="option"], [role="menuitem"]')).filter(visible));
       const rect = target.getBoundingClientRect();
       return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+    })()
+  `, true) as { x: number; y: number } | null;
+  if (!point) return false;
+  await clickPoint(win, point.x, point.y);
+  return true;
+}
+
+async function clickVideoModelOption(win: BrowserWindow, model: string) {
+  const point = await win.webContents.executeJavaScript(`
+    (() => {
+      const target = ${JSON.stringify(model.toLowerCase())};
+      const text = element => (element.innerText || element.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const names = label => label.match(/seedance\\s+\\d+\\.\\d+(?:\\s+(?:flash|fast|mini|pro|lite|turbo))?/g) || [];
+      const baseline = window.__studioModelMenuBaseline;
+      if (!baseline) return null;
+      const rows = document.querySelectorAll('div, button, li, [role="option"], [role="menuitem"]');
+      for (const row of Array.from(rows).reverse()) {
+        const rect = row.getBoundingClientRect();
+        if (!rect.width || !rect.height || baseline.has(row) || names(text(row))[0] !== target) continue;
+        let option = row;
+        while (option.parentElement && option.parentElement !== document.body) {
+          const parent = option.parentElement;
+          if (baseline.has(parent) || names(text(parent)).length !== 1) break;
+          option = parent;
+        }
+        const label = text(option);
+        if (names(label).length !== 1 || /升级|订阅解锁|会员专享|付费解锁/.test(label)
+            || option.closest('[disabled], [aria-disabled="true"], [data-disabled]')) continue;
+        const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        if (hit && option.contains(hit) && getComputedStyle(row).visibility === 'visible') return { x, y };
+      }
+      return null;
     })()
   `, true) as { x: number; y: number } | null;
   if (!point) return false;
@@ -921,18 +977,23 @@ function describeDurationControl(
   return `${control.tag}${control.role ? `[role=${control.role}]` : ""}，范围 ${control.min}-${control.max}，当前 ${currentDuration}s/档位 ${control.value || "未知"}，目标档位 ${targetSliderValue ?? "无法映射"}，原生滑块 ${control.isNative ? "是" : "否"}，方式 ${method}`;
 }
 
-async function readVideoSettings(win: BrowserWindow): Promise<DoubaoVideoSettings> {
+async function readVideoSettings(win: BrowserWindow, composerOnly = false): Promise<DoubaoVideoSettings> {
   const controls = await win.webContents.executeJavaScript(`
     (() => {
       const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      return Array.from(document.querySelectorAll('button, [role="button"], [tabindex], [class*="select" i], [class*="trigger" i]')).filter(visible).map(element => ({
+      const scope = ${composerOnly} ? document.querySelector('#input-engine-container') : document;
+      if (!scope) return [];
+      const selector = 'button, [role="button"], [tabindex], [class*="select" i], [class*="trigger" i]' + (${composerOnly} ? ', div, span' : '');
+      return Array.from(scope.querySelectorAll(selector)).filter(visible).filter(node => !${composerOnly} ||
+        (node.getBoundingClientRect().height <= 70 &&
+          !node.closest('[role="menu"], [role="listbox"], [role="option"], [data-popper-placement], [contenteditable="true"]'))).map(element => ({
         text: (element.textContent || '').trim(),
         area: element.getBoundingClientRect().width * element.getBoundingClientRect().height
       }));
     })()
   `, true) as Array<{ text: string; area: number }>;
   const model = controls
-    .filter((item) => /Seedance/i.test(item.text))
+    .filter((item) => composerOnly ? /^(?:模型\s*)?Seedance\s+\d+(?:\.\d+)?(?:\s+(?:Fast|Mini|Flash))?\s*[›>]?$/i.test(item.text) : /Seedance/i.test(item.text))
     .sort((a, b) => a.text.length - b.text.length || a.area - b.area)[0]?.text || "";
   const parameter = controls
     .map((item) => ({ ...item, parsed: parseDoubaoVideoParameterText(item.text) }))
@@ -945,12 +1006,12 @@ async function readVideoSettings(win: BrowserWindow): Promise<DoubaoVideoSetting
   };
 }
 
-async function clickVisibleText(win: BrowserWindow, labels: string[], exact: boolean) {
+async function clickVisibleText(win: BrowserWindow, labels: string[], exact: boolean, includeDivs = false) {
   const point = await win.webContents.executeJavaScript(`
     (() => {
       const labels = ${JSON.stringify(labels)}.map(value => value.toLowerCase());
       const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      const elements = Array.from(document.querySelectorAll('button, a, [role="button"], [role="option"], [role="menuitem"], li, [tabindex]')).filter(visible);
+      const elements = Array.from(document.querySelectorAll('button, a, [role="button"], [role="option"], [role="menuitem"], [role="tab"], li, [tabindex]' + (${includeDivs} ? ', div' : ''))).filter(visible);
       const matches = elements.filter(element => {
         const text = (element.textContent || element.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
         return labels.some(label => ${exact} ? text === label : text.includes(label));
@@ -988,6 +1049,15 @@ async function clickPoint(win: BrowserWindow, x: number, y: number) {
 async function countUploadedThumbnails(win: BrowserWindow) {
   return win.webContents.executeJavaScript(`
     (() => {
+      const imageComposer = location.pathname === '/chat/create-image' && document.querySelector('#input-engine-container');
+      if (imageComposer) {
+        return Array.from(imageComposer.querySelectorAll('[data-testid="attachment-image-card"]')).filter(card => {
+          const rect = card.getBoundingClientRect(), style = getComputedStyle(card);
+          return rect.width >= 32 && rect.height >= 32 && style.visibility === 'visible' && style.display !== 'none'
+            && !card.querySelector('[role="progressbar"]')
+            && Array.from(card.querySelectorAll('img')).some(image => image.complete && image.naturalWidth > 0);
+        }).length;
+      }
       const composer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).find(element => {
         const r = element.getBoundingClientRect(); return r.width > 120 && r.height > 20;
       });
@@ -1048,11 +1118,12 @@ async function waitUntil(check: () => Promise<boolean>, timeout: number, interva
 }
 
 async function revealImageInput(win: BrowserWindow) {
-  await win.webContents.executeJavaScript(`
+  const marked = await win.webContents.executeJavaScript(`
     (() => {
       document.querySelectorAll('[data-doubao-studio-upload]').forEach(element => element.removeAttribute('data-doubao-studio-upload'));
       const markInput = () => {
-        const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        const imageComposer = location.pathname === '/chat/create-image' && document.querySelector('#input-engine-container');
+        const inputs = Array.from((imageComposer || document).querySelectorAll('input[type="file"]'));
         const target = inputs.filter(input => /image|png|jpe?g|webp/i.test(input.accept || '')).pop() || inputs.pop();
         target?.setAttribute('data-doubao-studio-upload', 'true');
         return Boolean(target);
@@ -1068,12 +1139,14 @@ async function revealImageInput(win: BrowserWindow) {
       target?.click();
       return markInput() || Boolean(target);
     })()
-  `, true);
+  `, true) as boolean;
+  if (marked) return;
   await delay(300);
   await win.webContents.executeJavaScript(`
     (() => {
       if (document.querySelector('input[data-doubao-studio-upload="true"]')) return true;
-      const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+      const imageComposer = location.pathname === '/chat/create-image' && document.querySelector('#input-engine-container');
+      const inputs = Array.from((imageComposer || document).querySelectorAll('input[type="file"]'));
       const target = inputs.filter(input => /image|png|jpe?g|webp/i.test(input.accept || '')).pop() || inputs.pop();
       target?.setAttribute('data-doubao-studio-upload', 'true');
       return Boolean(target);
@@ -1156,6 +1229,10 @@ interface GenerationSnapshot {
   imageUrls: string[];
   imageCandidates: DoubaoImageCandidateSnapshot[];
   videoCardCount: number;
+  gateText: string;
+  imageGenerating?: boolean;
+  assistantReplies?: DoubaoAssistantReply[];
+  responseStreaming?: boolean;
 }
 
 async function readGenerationSnapshot(win: BrowserWindow, route: "image" | "video"): Promise<GenerationSnapshot> {
@@ -1167,36 +1244,80 @@ async function readGenerationSnapshot(win: BrowserWindow, route: "image" | "vide
         return br.width * br.height - ar.width * ar.height;
       })[0];
       const composerText = composer ? (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement ? composer.value : (composer.innerText || composer.textContent || '')) : '';
+      const isImageReply = (${imageReplyText.toString()});
+      const controlSelector = 'button, [role="button"], [role="menuitem"], [data-testid]';
+      const controls = node => Array.from(node.querySelectorAll(controlSelector));
+      const controlLabel = node => ['data-testid', 'aria-label', 'title', 'data-tooltip'].map(attr => node.getAttribute(attr) || '').join(' ');
+      const responseStreaming = controls(document).some(node => {
+        const label = controlLabel(node);
+        return (/停止(?:生成|回答|回复)|stop[_ -]?(?:generat|respond|answer)|chat_input_stop/i.test(label) ||
+          (node.matches('button, [role="button"]') && /^(停止生成|停止回答|停止回复)$/.test((node.innerText || '').trim()))) && visible(node);
+      });
+      const resultMessages = Array.from(document.querySelectorAll('[data-message-role="assistant"], [data-testid="receive_message"]'));
       const imageCandidates = Array.from(document.images).filter(image => {
         const src = image.currentSrc || image.src || '';
         const rect = image.getBoundingClientRect();
-        return image.naturalWidth >= 256 && image.naturalHeight >= 256 && rect.width >= 96 && rect.height >= 96 &&
-          /^(?:https?:|blob:|data:image)/i.test(src) && !/avatar|emoji|icon|logo|video_dsz|sticker/i.test(src);
+        return !image.closest('[data-testid="canvas_panel_container"], [data-testid="image_editor_panel"]') &&
+          image.naturalWidth >= 256 && image.naturalHeight >= 256 && rect.width >= 96 && rect.height >= 96 &&
+          visible(image) &&
+          /^(?:https?:|blob:|data:image)/i.test(src) &&
+          (!/^https?:/i.test(src) || !/avatar|emoji|icon|logo|video_dsz|sticker/i.test(new URL(src).pathname));
       }).map(image => {
         const src = image.currentSrc || image.src || '';
         const composerRoot = composer ? composer.closest('form, [class*="input" i], [class*="composer" i], [class*="send" i]') : null;
-        const inComposer = Boolean((composerRoot && composerRoot.contains(image)) || image.closest('form, [class*="upload-preview" i], [class*="attachment-preview" i]'));
-        let role = 'unknown';
-        let contextText = '';
+        const inComposer = Boolean((composerRoot && composerRoot.contains(image)) || image.closest('form, #input-engine-container, [data-testid="attachment-image-card"], [class*="upload-preview" i], [class*="attachment-preview" i]'));
+        const message = image.closest('[data-message-role], [data-testid="receive_message"], [data-testid="send_message"]');
+        const messageRole = message?.getAttribute('data-message-role');
+        let role = messageRole === 'user' || message?.matches('[data-testid="send_message"]') ? 'user'
+          : messageRole === 'assistant' || message?.matches('[data-testid="receive_message"]') ? 'assistant' : 'unknown';
+        let contextText = message ? message.innerText || '' : '';
         let node = image.parentElement;
-        for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+        for (let depth = 0; !message && node && depth < 8; depth += 1, node = node.parentElement) {
           const marker = [node.id, node.className, node.getAttribute('data-testid'), node.getAttribute('data-role'), node.getAttribute('data-message-author'), node.getAttribute('aria-label')]
             .filter(value => typeof value === 'string').join(' ').toLowerCase();
-          if (role === 'unknown' && /assistant|bot|answer|receive|ai-message|message-ai/.test(marker)) role = 'assistant';
           if (role === 'unknown' && /(?:^|[-_ ])user(?:$|[-_ ])|question|sent-message|message-user/.test(marker)) role = 'user';
+          if (role === 'unknown' && /assistant|bot|answer|receive|ai-message|message-ai/.test(marker)) role = 'assistant';
           const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
-          if (text && text.length <= 2000) contextText = text;
+          if (text && text.length <= 2000 && (role === 'assistant' || !contextText)) contextText = text;
+          if (role !== 'unknown') break;
         }
-        if (role === 'unknown' && /(?:^|[\\s，。！])(?:已生成|生成完成|这版|为你生成)/.test(contextText)) role = 'assistant';
-        return { url: src, role, inComposer, contextText };
+        if (role === 'unknown' && isImageReply(contextText) && image.closest('[data-testid="message_image_content"], [data-testid="mdbox_image"]')) role = 'assistant';
+        const grid = image.closest('[data-testid="message_image_content"]');
+        const reply = message?.closest('[data-testid="union_message"]') || message;
+        const hasCompletionControl = role === 'assistant' && (
+          grid?.getAttribute('data-finished') === 'true' ||
+          Boolean(reply && controls(reply).some(control => {
+            const label = controlLabel(control);
+            return /点赞|点踩|重新生成|下载原图|(?:^|[_ -])(?:dislike|regenerate|download|like)(?:$|[_ -])/i.test(label) && visible(control);
+          }))
+        );
+        const box = image.getBoundingClientRect();
+        const replyIndex = message ? resultMessages.indexOf(message) : -1;
+        const slot = replyIndex < 0 ? undefined : [replyIndex, box.left, box.top, box.width, box.height].map(Math.round);
+        const topImage = replyIndex >= 0 && document.elementsFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+          .find(node => node.tagName === 'IMG' && node.naturalWidth >= 256 && node.naturalHeight >= 256);
+        return { url: src, role, inComposer, contextText, hasCompletionControl, slot, front: topImage === image,
+          isGenerating: grid?.getAttribute('data-finished') === 'false' };
       });
       const imageUrls = imageCandidates.map(item => item.url).filter((value, index, values) => value && values.indexOf(value) === index);
       return {
         url: location.href,
         bodyText: document.body.innerText || '',
+        gateText: Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [role="alert"], [class*="captcha" i], iframe[src*="captcha" i]'))
+          .filter(visible).map(element => element.matches('iframe[src*="captcha" i]') ? '人机验证' : element.innerText || element.getAttribute('aria-label') || '').join('\\n'),
         composerText,
+        assistantReplies: Array.from(document.querySelectorAll(
+          '[data-message-role="assistant"], [data-testid="receive_message"]'
+        )).filter(node => visible(node) && !node.closest('#input-engine-container, [data-testid="canvas_panel_container"]'))
+          .slice(-12).map(node => ({
+            id: node.getAttribute('data-message-id') || node.querySelector('[data-message-id]')?.getAttribute('data-message-id') || '',
+            selector: node.getAttribute('data-message-role') === 'assistant' ? '[data-message-role="assistant"]' : '[data-testid="receive_message"]',
+            text: (node.innerText || '').trim().slice(-4000)
+          })).filter(reply => reply.text),
         imageUrls,
         imageCandidates,
+        responseStreaming,
+        imageGenerating: ${route === "image"} && responseStreaming,
         videoCardCount: document.querySelectorAll('[class*="block-video"]').length
       };
     })()
@@ -1209,25 +1330,51 @@ async function verifyBeforeSubmit(win: BrowserWindow, options: GenerationMonitor
     const expected = doubaoAspectRatio(options.imageAspectRatio || "");
     const actual = doubaoAspectRatio(await readImageAspectRatio(win));
     if (!expected || actual !== expected) throw new Error(`自动生成已拦截：图片比例为 ${actual || "未识别"}，应为 ${expected || "未设置"}`);
+    if (options.expectedReferenceCount && await countUploadedThumbnails(win) < options.expectedReferenceCount) {
+      throw new Error("自动生成已拦截：参考图缩略图数量与任务不符");
+    }
     return;
   }
   if (!options.videoSettings) throw new Error("自动生成已拦截：缺少视频参数");
-  const mismatches = compareDoubaoVideoSettings(options.videoSettings, await readVideoSettings(win));
+  const mode = await readCreationTabs(win, "video");
+  if (!isCreationPage(win.webContents.getURL()) || !mode.target || !(mode.selected || mode.videoPlaceholder)) {
+    throw new Error("自动生成已拦截：当前不在「AI 创作 → 视频」，请重新打开任务");
+  }
+  const mismatches = compareDoubaoVideoSettings(options.videoSettings, await readVideoSettings(win, true));
   if (mismatches.length) throw new Error(`自动生成已拦截：${mismatches.join("；")}`);
   if (options.expectsFirstFrame && await countUploadedThumbnails(win) < 1) {
     throw new Error("自动生成已拦截：没有回读到首帧缩略图");
   }
 }
 
-async function clickGenerateButton(win: BrowserWindow) {
+async function clickGenerateButton(win: BrowserWindow, expectedVideoModel?: string) {
+  win.webContents.focus();
   const point = await win.webContents.executeJavaScript(`
     (() => {
       const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      const selectors = '.send-btn-wrapper button, button[data-testid*="send" i], button[aria-label*="生成"], button[aria-label*="发送"]';
-      const candidates = Array.from(document.querySelectorAll(selectors)).filter(element => visible(element) && !element.disabled && element.getAttribute('aria-disabled') !== 'true');
-      const element = candidates[candidates.length - 1];
-      if (!element) return null;
-      const r = element.getBoundingClientRect();
+      const send = '[data-testid="chat_input_send_button"]';
+      const selector = send + ', .send-btn-wrapper button, button[aria-label="发送"], button[aria-label="生成"]';
+      const creation = (${isDoubaoCreationPage.toString()})(location.href);
+      const composer = document.querySelector('#input-engine-container');
+      const expectedModel = ${JSON.stringify(expectedVideoModel ?? "")};
+      if (expectedModel) {
+        if (!creation || !composer || !visible(composer)) return null;
+        const mode = (${inspectCreationTabs.toString()})('video', false);
+        if (!mode.target || !(mode.selected || mode.videoPlaceholder)) return null;
+        const normalizeModel = (${normalizedModelName.toString()});
+        if (!Array.from(composer.querySelectorAll('button, [role="button"], [tabindex], div, span')).some(node =>
+          visible(node) && node.getBoundingClientRect().height <= 70 && !node.closest('[role="menu"], [role="listbox"], [role="option"], [data-popper-placement], [contenteditable="true"]') &&
+          normalizeModel(node.textContent || '') === normalizeModel(expectedModel))) return null;
+      }
+      const scope = composer && visible(composer) ? composer : document;
+      const candidates = Array.from(scope.querySelectorAll(creation && scope === document ? send : selector)).filter(element => {
+        if (!visible(element) || element.closest(':disabled, [aria-disabled="true"], [data-disabled]:not([data-disabled="false"])')) return false;
+        const r = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      });
+      const target = candidates.find(element => element.matches(send)) || candidates.at(-1);
+      if (!target) return null;
+      const r = target.getBoundingClientRect();
       return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
     })()
   `, true) as { x: number; y: number } | null;
@@ -1285,91 +1432,94 @@ async function waitForGenerationStart(
     if (win.isDestroyed()) throw new Error("豆包窗口已关闭");
     const current = await readGenerationSnapshot(win, route);
     throwIfGenerationRejected(baseline, current);
-    const failure = generationFailure(current.bodyText);
+    const failure = generationFailure(newPageText(current, baseline));
     if (failure) throw new Error(failure);
     const composerCleared = normalizeComposerText(current.composerText) === "" && normalizeComposerText(baseline.composerText) !== "";
     const progress = route === "image"
-      ? /正在生成图片|图片生成中|已生成图片/.test(current.bodyText)
+      ? current.imageGenerating || /正在生成图片|图片生成中|已生成图片/.test(current.bodyText) ||
+        completedImageUrls(baseline.imageUrls, current.imageCandidates, false, newPageText(current, baseline)).length > 0
       : /大约需要\s*\d+\s*[-–—至]\s*\d+\s*分钟|视频生成好后|视频生成中|你的视频生成好了/.test(current.bodyText);
     return current.url !== baseline.url || composerCleared || progress;
   }, timeout, 1_000);
 }
 
+const VIDEO_CONFIRMATION_TIMEOUT_MS = 90_000;
+
 async function waitForVideoGenerationStart(
   win: BrowserWindow,
   baseline: GenerationSnapshot,
+  options: GenerationMonitorOptions,
   autoClick: boolean,
-  onProgress?: GenerationMonitorOptions["onProgress"]
+  log: (event: string, details: Record<string, unknown>) => void
 ) {
-  let confirmationSent = false;
+  const baselineReplies = baseline.assistantReplies ?? [];
+  let confirmationAttemptedAt: number | undefined;
   let lastNotice = "";
   const startedAt = Date.now();
   while (true) {
+    if (options.shouldCancel?.()) throw new Error("已取消视频生成");
     if (win.isDestroyed()) throw new Error("豆包窗口已关闭");
+    await dismissKnownPromos(win);
     const current = await readGenerationSnapshot(win, "video");
-    throwIfGenerationRejected(baseline, current);
-    const recentText = current.bodyText.slice(-6_000);
-    const safetyConfirmation = /安全确认|上传素材.{0,30}(?:已获|获得).{0,12}授权|确认.{0,20}(?:拥有|获得).{0,12}授权/.test(recentText);
-    const confirmationRequested = /确认后我再开始生成视频|确认后(?:再)?开始生成|请确认(?:后)?(?:我再)?开始生成/.test(recentText);
-    const generationStarted = /视频生成好后|视频生成中|预计等待\s*\d+\s*分钟|大约需要\s*\d+\s*[-–—至]\s*\d+\s*分钟|你的视频生成好了/.test(recentText);
-    if (generationStarted || current.videoCardCount > baseline.videoCardCount) return true;
+    const reply = newDoubaoAssistantReply(current.url, current.assistantReplies ?? [], baselineReplies);
+    const confirmation = reply && videoConfirmationKind(reply.text);
+    if (reply && confirmation && lastNotice !== confirmation) {
+      log("video_confirmation_detected", {
+        kind: confirmation, selector: reply.selector, messageId: reply.id, responseLength: reply.text.length
+      });
+      lastNotice = confirmation;
+    }
 
-    if (safetyConfirmation) {
-      if (lastNotice !== "请在豆包完成安全确认") {
-        onProgress?.("waiting", "请在豆包完成安全确认");
-        lastNotice = "请在豆包完成安全确认";
-      }
+    if (confirmation === "safety" || /人机验证|验证码|安全确认|素材授权|请先登录/.test(current.gateText)) {
+      options.onProgress?.("waiting", "请在豆包完成安全确认");
       await delay(1_000);
       continue;
     }
 
-    if (confirmationRequested) {
-      if (lastNotice !== "等待在豆包确认") {
-        onProgress?.("waiting", "等待在豆包确认");
-        lastNotice = "等待在豆包确认";
+    const generatingReply = reply?.text ?? "";
+    const rejection = reply && !confirmation && detectDoubaoRejection("", reply.text);
+    const generationStarted = !rejection && videoGenerationInProgress(generatingReply);
+    if (current.videoCardCount > baseline.videoCardCount || (generationStarted && !confirmation)) return true;
+
+    if (reply && confirmation === "generation" && !confirmationAttemptedAt) {
+      if (!autoClick) {
+        options.onProgress?.("waiting", "等待在豆包确认");
+      } else if (!current.responseStreaming && normalizeComposerText(current.composerText) === "") {
+        const message = "确认生成";
+        options.onProgress?.("waiting", "豆包要求确认，自动补发一次");
+        if (!await fillAndConfirmComposer(win, message)) {
+          throw new Error("豆包要求确认生成，但未能填写确认消息");
+        }
+        const beforeClick = await readGenerationSnapshot(win, "video");
+        const latestReply = newDoubaoAssistantReply(beforeClick.url, beforeClick.assistantReplies ?? [], baselineReplies);
+        if (/人机验证|验证码|安全确认|素材授权|请先登录/.test(beforeClick.gateText) ||
+            doubaoConversationId(beforeClick.url) !== doubaoConversationId(current.url) ||
+            normalizeComposerText(beforeClick.composerText) !== message ||
+            beforeClick.responseStreaming || latestReply?.text !== reply.text || latestReply?.id !== reply.id ||
+            beforeClick.videoCardCount > current.videoCardCount) {
+          throw new Error("确认生成前页面状态发生变化，请核对原对话");
+        }
+        if (!await clickGenerateButton(win)) {
+          throw new Error("豆包要求确认生成，但未找到可点击的确认消息发送按钮");
+        }
+        confirmationAttemptedAt = Date.now();
+        log("video_confirmation_sent", { selector: reply.selector, messageId: reply.id });
+        options.onProgress?.("waiting", "已补发确认，等待豆包开始生成");
       }
-      if (autoClick && !confirmationSent) {
-        await clearComposerAttachments(win);
-        if (!await fillAndConfirmComposer(win, "确认")) throw new Error("豆包要求二次确认，但工作台未能填入纯文字“确认”");
-        if (!await clickGenerateButton(win)) throw new Error("豆包要求二次确认，但工作台没有找到确认消息发送按钮");
-        confirmationSent = true;
-        await delay(600);
-        await clearComposerAttachments(win);
-      }
-      await delay(800);
-      continue;
+    } else if (rejection && !current.responseStreaming) {
+      throw new GenerationRejectedError(rejection, current);
     }
 
+    if (confirmationAttemptedAt && Date.now() - confirmationAttemptedAt >= VIDEO_CONFIRMATION_TIMEOUT_MS) {
+      throw new Error("已补发一次「确认生成」，豆包仍未开始生成，请检查原对话");
+    }
     const elapsedMinutes = Math.floor((Date.now() - startedAt) / 60_000);
     if (elapsedMinutes >= 30 && lastNotice !== "尚未确认开始，继续监听") {
-      onProgress?.("waiting", "尚未确认开始，继续监听");
+      options.onProgress?.("waiting", "尚未确认开始，继续监听");
       lastNotice = "尚未确认开始，继续监听";
     }
     await delay(1_000);
   }
-}
-
-async function clearComposerAttachments(win: BrowserWindow) {
-  await win.webContents.executeJavaScript(`
-    (() => {
-      const visible = element => { const r = element.getBoundingClientRect(); const s = getComputedStyle(element); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-      const composer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).filter(visible).sort((a, b) => {
-        const ar = a.getBoundingClientRect(); const br = b.getBoundingClientRect(); return br.width * br.height - ar.width * ar.height;
-      })[0];
-      if (!composer) return 0;
-      const composerRect = composer.getBoundingClientRect();
-      const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(button => {
-        if (!visible(button)) return false;
-        const rect = button.getBoundingClientRect();
-        const label = (button.getAttribute('aria-label') || button.getAttribute('title') || button.textContent || '').replace(/\\s+/g, '').trim();
-        return rect.bottom >= composerRect.top - 240 && rect.top <= composerRect.bottom && /^(删除|移除|清除|关闭)(附件|图片)?$/.test(label);
-      });
-      buttons.forEach(button => button.click());
-      Array.from(document.querySelectorAll('input[type="file"]')).forEach(input => { try { input.value = ''; } catch {} });
-      return buttons.length;
-    })()
-  `, true);
-  await delay(250);
 }
 
 async function waitForGenerationCompletion(
@@ -1386,24 +1536,26 @@ async function waitForGenerationCompletion(
   let lastExpectedMinutes = -1;
   let overdueReported = false;
   const beforeImages = new Set(baseline.imageUrls);
+  let pendingImages: { key: string; since: number } | undefined;
   while (true) {
     if (shouldCancel?.()) throw new Error("已取消重新生图");
     if (win.isDestroyed()) throw new Error("豆包窗口已关闭");
     const current = await readGenerationSnapshot(win, route);
-    throwIfGenerationRejected(baseline, current);
-    const failure = generationFailure(current.bodyText);
+    const failure = generationFailure(newPageText(current, baseline));
     if (failure && route === "image") throw new Error(failure);
-    const imageUrls = newGeneratedImageUrls(beforeImages, current.imageCandidates);
-    if (route === "image" && imageUrls.length && (imageReplyText(current.bodyText) || current.imageCandidates.some((candidate) => imageReplyText(candidate.contextText)))) {
-      await delay(2_000);
-      const stable = await readGenerationSnapshot(win, route);
-      const stableUrls = newGeneratedImageUrls(beforeImages, stable.imageCandidates);
-      if (stableUrls.length) {
-        onImageDetected?.(stable, stableUrls);
-        return { ...stable, imageUrls: stableUrls };
+    if (route === "image") {
+      const replyText = newPageText(current, baseline);
+      const generating = Boolean(current.imageGenerating) || /^(?:正在生成(?:图片|图像)?[.…。 ]*|(?:图片|图像)?生成中[.…。 ]*|停止生成)$/m.test(replyText);
+      const imageUrls = completedImageUrls(beforeImages, current.imageCandidates, generating, replyText);
+      const key = imageUrls.map(stableImageUrl).sort().join("\n");
+      if (!key) pendingImages = undefined;
+      else if (pendingImages?.key !== key) pendingImages = { key, since: Date.now() };
+      else if (Date.now() - pendingImages.since >= 2_000) {
+        onImageDetected?.(current, imageUrls);
+        return { ...current, imageUrls };
       }
     }
-    if (route === "video" && current.videoCardCount > baseline.videoCardCount && /视频生成好了|视频已生成/.test(current.bodyText)) {
+    if (route === "video" && current.videoCardCount > baseline.videoCardCount && /视频生成好了|视频已生成|视频生成完成|视频(?:生成)?任务(?:已完成|生成成功)/.test(newPageText(current, baseline))) {
       return current;
     }
     if (route === "video") {
@@ -1428,7 +1580,7 @@ async function waitForGenerationCompletion(
         overdueReported = true;
       }
     }
-    await delay(route === "image" ? 1_500 : 3_000);
+    await delay(route === "image" ? (pendingImages ? 500 : 1_500) : 3_000);
   }
 }
 
@@ -1445,17 +1597,32 @@ function generationFailure(bodyText: string) {
   return match ? `豆包报告生成失败：${match[0]}` : "";
 }
 
+function newPageText(current: GenerationSnapshot, baseline: GenerationSnapshot) {
+  const previous = new Set(baseline.bodyText.split(/\r?\n/).map(line => line.trim()));
+  return current.bodyText.split(/\r?\n/).filter(line => !previous.has(line.trim())).join("\n").slice(-6_000);
+}
+
 async function openLatestVideoPreview(win: BrowserWindow) {
   const point = await win.webContents.executeJavaScript(`
     (() => {
+      const preview = Array.from(document.querySelectorAll('video')).some(video => {
+        const rect = video.getBoundingClientRect();
+        return !video.closest('[class*="block-video"]') && rect.width > 120 && rect.height > 80
+          && video.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      });
+      if (preview) return { alreadyOpen: true, x: 0, y: 0 };
       const cards = Array.from(document.querySelectorAll('[class*="block-video"]'));
       const element = cards[cards.length - 1];
       if (!element) return null;
+      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       const rect = element.getBoundingClientRect();
-      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+      return { alreadyOpen: false, x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
     })()
-  `, true) as { x: number; y: number } | null;
+  `, true) as { alreadyOpen: boolean; x: number; y: number } | null;
   if (!point) throw new Error("已检测到视频完成，但没有找到最新视频卡片");
+  if (point.alreadyOpen) return;
+  win.webContents.sendInputEvent({ type: "mouseMove", x: point.x, y: point.y });
+  await delay(500);
   await clickPoint(win, point.x, point.y);
   await waitUntil(async () => {
     await pauseAndMuteVideos(win);
@@ -1576,9 +1743,11 @@ async function downloadOfficialOriginal(
     const first = await runOfficialDownloadWithRetry(win, `${finalPath}.attempt1.mp4`, "primary", onDiagnostic);
     let selected = first;
     if (videoSourceHasWatermark(first.sourceUrl)) {
-      const second = await runOfficialDownloadWithRetry(win, `${finalPath}.attempt2.mp4`, "unwatermarked_retry", onDiagnostic);
-      if (!videoSourceHasWatermark(second.sourceUrl)) selected = second;
-      else selected = second;
+      try {
+        selected = await runOfficialDownloadWithRetry(win, `${finalPath}.attempt2.mp4`, "unwatermarked_retry", onDiagnostic);
+      } catch (error) {
+        onDiagnostic?.("warn", "video_unwatermarked_retry_unavailable", { message: errorMessage(error) });
+      }
     }
     for (const attempt of [first, selected]) {
       if (attempt.filePath !== selected.filePath && existsSync(attempt.filePath)) unlinkSync(attempt.filePath);
@@ -1624,34 +1793,289 @@ async function runOfficialDownloadWithRetry(
   throw new Error(`自动等待并重试 ${waits.length} 次后仍未完成官方下载：${errorMessage(lastError)}`);
 }
 
+function inspectPromoClose() {
+    const visible = (node: Element) => {
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.visibility === "visible" && style.display !== "none" &&
+            !node.closest('[aria-hidden="true"], [hidden], [inert]');
+    };
+    const closeControl = 'button, [role="button"], [aria-label], [title], [data-testid], [class*="close" i], [tabindex]';
+    for (const heading of document.querySelectorAll('h1,h2,h3,h4,[role="heading"],div,span,p')) {
+        const title = heading.textContent?.replace(/\s+/g, "") || "";
+        const canvas = title === "在画布中自由编辑";
+        const desktop = /^下载(?:豆包)?(?:电脑版|桌面版)(?:使用完整功能|使用全部功能)?$/.test(title);
+        if ((!canvas && !desktop) || !visible(heading))
+            continue;
+        for (let panel = heading.parentElement, depth = 0; panel && panel !== document.body && depth < 8; panel = panel.parentElement, depth++) {
+            if (panel.matches('main, #input-engine-container, [data-message-role], [data-testid="receive_message"]'))
+                break;
+            const content = ((panel as HTMLElement).innerText || "").replace(/\s+/g, "");
+            if (canvas ? !content.includes("打开画布") : !/使用(?:完整|全部)功能/.test(content)) continue;
+            const bounds = panel.getBoundingClientRect();
+            if (bounds.width < 220 || bounds.height < 150) continue;
+            if (desktop) {
+                const later = Array.from(panel.querySelectorAll<HTMLElement>(closeControl)).find(node =>
+                    visible(node) && /^(?:下次提醒我|下次再说)$/.test(node.innerText?.trim()));
+                if (later) {
+                    const rect = later.getBoundingClientRect();
+                    const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+                    if (later.contains(document.elementFromPoint(x, y))) return { x, y };
+                }
+            }
+            const candidates = Array.from(panel.querySelectorAll(closeControl)).filter(node => {
+                if (!visible(node)) return false;
+                const rect = node.getBoundingClientRect();
+                return rect.width <= 65 && rect.height <= 65 && rect.top >= bounds.top - 16 &&
+                    rect.top <= bounds.top + 64 && rect.right >= bounds.right - 75 && rect.right <= bounds.right + 16;
+            });
+            for (const node of candidates) {
+                const label = [(node as HTMLElement).innerText, node.getAttribute("aria-label"), node.getAttribute("title")].map(value => value?.trim());
+                const marker = [node.getAttribute("data-testid"), node.getAttribute("class")].join(" ");
+                if (!label.some(value => /^(?:×|✕|✖|X|关闭(?:弹窗)?|close)$/i.test(value || "")) &&
+                    !/(?:^|[ _-])close(?:$|[ _-])/i.test(marker) && !node.querySelector("svg")) continue;
+                const rect = node.getBoundingClientRect();
+                const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+                if (node.contains(document.elementFromPoint(x, y))) return { x, y };
+            }
+        }
+    }
+    return null;
+}
+async function dismissKnownPromos(win: BrowserWindow) {
+    const point = await win.webContents.executeJavaScript(`(${inspectPromoClose.toString()})()`, true);
+    if (point) {
+      await clickPoint(win, point.x, point.y);
+      await delay(300);
+    }
+}
+function locateGeneratedImageCard(expected: string, previewSelector: string, imageKey: (value: string) => string) {
+    const dialog = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-slot="dialog-overlay"]';
+    const composer = '#input-engine-container';
+    const excluded = previewSelector + ', ' + dialog + ', ' + composer +
+        ', [data-message-role="user"], [data-testid="send_message"]';
+    const isCardImage = (node: Element) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width >= 96 && rect.height >= 96;
+    };
+    const matches = Array.from(document.images).filter(node =>
+        !node.closest(excluded) && isCardImage(node) && imageKey(node.currentSrc || node.src) === expected);
+    if (!matches.length) return null;
+    const replySelector = '[data-message-role="assistant"], [data-testid="receive_message"]';
+    const imageScope = '[data-testid="mdbox_image"], [data-testid="message_image_content"], figure, picture';
+    const ordered = matches.reverse().sort((a, b) => Number(Boolean(b.closest(replySelector))) - Number(Boolean(a.closest(replySelector))));
+    let failure: Extract<ReturnType<typeof inspectPoint>, { blocked: true }> | undefined;
+    for (const image of ordered) {
+        image.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        const rect = image.getBoundingClientRect();
+        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.left + rect.width);
+        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.top + rect.height);
+        if (right - left < 32 || bottom - top < 32) continue;
+        for (const [u, v] of [[.5, .5], [.32, .45], [.68, .55], [.5, .32], [.5, .68]]) {
+            const x = Math.round(left + (right - left) * u), y = Math.round(top + (bottom - top) * v);
+            const result = inspectPoint(image, rect, x, y);
+            if (!("blocked" in result)) return result;
+            if (!failure) failure = result;
+            if (result.reason === "dialog_overlay" || result.reason === "composer_overlay") return result;
+        }
+    }
+    return failure ?? { blocked: true as const, reason: "image_outside_viewport", hit: null };
+
+    function inspectPoint(image: HTMLImageElement, rect: DOMRect, x: number, y: number) {
+        const stack = document.elementsFromPoint(x, y);
+        const hit = stack[0];
+        const blocked = (reason: string) => ({ blocked: true as const, reason, hit: hit ? {
+            tagName: hit.tagName,
+            className: (hit.getAttribute("class") || "").slice(0, 200),
+            dataTestId: (hit.getAttribute("data-testid") || "").slice(0, 160),
+            textContent: (hit.textContent || "").trim().replace(/\s+/g, " ").slice(0, 160),
+            targetInStack: stack.includes(image), stackDepth: stack.length,
+            targetSize: [Math.round(rect.width), Math.round(rect.height)],
+            hitSize: [Math.round(hit.getBoundingClientRect().width), Math.round(hit.getBoundingClientRect().height)],
+            sameReply: Boolean(image.closest(replySelector) && image.closest(replySelector) === hit.closest(replySelector))
+        } : null });
+        if (!hit) return blocked("empty_hit_stack");
+        if (hit.closest(dialog)) return blocked("dialog_overlay");
+        if (hit.closest(composer)) return blocked("composer_overlay");
+        // An edit-named card or a decorative overlay is not an action control.
+        const control = hit.closest('button, a, [role="button"], [role="menuitem"]');
+        if (control && [
+            control.getAttribute("aria-label"), control.getAttribute("title"),
+            control.getAttribute("data-testid"), control.textContent
+        ].some(label => /^(?:下载(?:原图|图片)?|保存(?:原图|图片)?|删除(?:图片)?|关闭(?:弹窗|预览)?|[×✕✖])$|(?:^|[^a-z])(?:download|save|delete|close)(?:[^a-z]|$)/i.test((label || "").trim()))) {
+            return blocked("action_control");
+        }
+        if (hit.closest(excluded)) return blocked("excluded_overlay");
+        // Inline replies can render a placeholder and a full-resolution IMG in one visual slot.
+        // The IMG with pointer-events:none never appears in elementsFromPoint.
+        const foreground = stack.find((node): node is HTMLImageElement => node.tagName === "IMG" && isCardImage(node));
+        if (foreground && foreground !== image) {
+            const sameSource = imageKey(foreground.currentSrc || foreground.src) === expected;
+            const other = foreground.getBoundingClientRect();
+            const sameSlot = ["left", "top", "width", "height"].every(key => Math.abs(other[key as "left" | "top" | "width" | "height"] - rect[key as "left" | "top" | "width" | "height"]) <= 4);
+            const group = image.closest(imageScope);
+            const sameCard = (group && group.contains(foreground)) ||
+                (image.parentElement && image.parentElement === foreground.parentElement);
+            const sameReply = image.closest(replySelector) && image.closest(replySelector) === foreground.closest(replySelector);
+            if (foreground.closest(excluded) || !(sameSource || (sameSlot && (sameCard || sameReply))))
+                return blocked("different_image_at_point");
+            return { x, y };
+        }
+        if (stack.includes(image)) return { x, y };
+        const wrapper = image.closest(imageScope) || image.parentElement;
+        if (wrapper && wrapper.contains(hit) && !wrapper.matches('main, body, [data-message-role], [data-testid="receive_message"]') &&
+            Array.from(wrapper.querySelectorAll("img")).filter(isCardImage).every(node => {
+                const box = node.getBoundingClientRect();
+                return Math.abs(box.left - rect.left) <= 4 && Math.abs(box.top - rect.top) <= 4 &&
+                    Math.abs(box.width - rect.width) <= 4 && Math.abs(box.height - rect.height) <= 4;
+            })) return { x, y };
+        const inlineReply = image.closest(replySelector);
+        if (inlineReply && inlineReply.contains(hit) && !hit.closest("a, input, textarea, [role='menu'], [contenteditable='true']")) {
+            const bounds = hit.getBoundingClientRect();
+            if (["left", "top", "width", "height"].every(key => Math.abs(bounds[key as "left" | "top" | "width" | "height"] - rect[key as "left" | "top" | "width" | "height"]) <= 4))
+                return { x, y };
+        }
+        return blocked("target_image_missing_from_hit_stack");
+    }
+}
+async function downloadOfficialImage(
+  win: BrowserWindow, candidateUrl: string, outputFolder: string, baseName: string,
+  onBlocked?: (details: { reason: string; hit: { tagName: string; className: string; dataTestId: string; textContent: string } | null }) => void
+) {
+  await dismissKnownPromos(win);
+  const previewSelector = '[data-testid="image_editor_panel"], [data-testid="canvas_panel_container"][data-visible="true"]';
+  const previewOpen = () => win.webContents.executeJavaScript(`
+    Array.from(document.querySelectorAll(${JSON.stringify(previewSelector)})).some(node => {
+      const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
+      return rect.width > 0 && rect.height > 0 && style.visibility === 'visible' && style.display !== 'none';
+    })
+  `, true) as Promise<boolean>;
+
+  if (await previewOpen()) {
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+    if (!await waitUntil(async () => !await previewOpen(), 1_500, 200)) {
+      const close = await win.webContents.executeJavaScript(`
+        (() => {
+          const panel = document.querySelector('[data-testid="image_editor_panel"]');
+          const save = panel?.querySelector('[data-testid="edit_image_download_button"]');
+          if (!save) return null;
+          const anchor = save.getBoundingClientRect();
+          const controls = Array.from(panel.querySelectorAll('button, [role="button"]')).map(node => node.getBoundingClientRect());
+          const last = controls.filter(rect => rect.width > 0 && rect.height > 0 && rect.left > anchor.right &&
+            Math.abs(rect.top + rect.height / 2 - anchor.top - anchor.height / 2) <= 10).at(-1);
+          return last ? { x: Math.round(last.left + last.width / 2), y: Math.round(last.top + last.height / 2) } : null;
+        })()
+      `, true) as { x: number; y: number } | null;
+      if (close) await clickPoint(win, close.x, close.y);
+      if (!await waitUntil(async () => !await previewOpen(), 3_000, 250)) {
+        throw new Error("上一个图片预览仍打开，请关闭后检查官方下载");
+      }
+    }
+  }
+
+  const card = await win.webContents.executeJavaScript(
+    `(${locateGeneratedImageCard.toString()})(${JSON.stringify(stableImageUrl(candidateUrl))}, ${JSON.stringify(previewSelector)}, (${stableImageUrl.toString()}))`, true
+  ) as ReturnType<typeof locateGeneratedImageCard>;
+  if (!card) throw new Error("已识别出图，但找不到此次生成的图片卡片，豆包页面已保留");
+  if ("blocked" in card) {
+    onBlocked?.({ reason: card.reason, hit: card.hit });
+    throw new Error("已找到此次生成的图片卡片，但点击位置被其他控件或弹窗遮挡，豆包页面已保留");
+  }
+  await clickPoint(win, card.x, card.y);
+
+  const saveButton = '[data-testid="image_editor_panel"] [data-testid="edit_image_download_button"]';
+  const findSave = () => win.webContents.executeJavaScript(`
+    (() => {
+      const node = document.querySelector(${JSON.stringify(saveButton)});
+      if (!node || node.matches(':disabled, [aria-disabled="true"]')) return null;
+      const rect = node.getBoundingClientRect();
+      const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+      return rect.width && rect.height && node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()
+  `, true) as Promise<{ x: number; y: number } | null>;
+  await waitUntil(async () => Boolean(await findSave()), 12_000, 300);
+  const save = await findSave();
+  if (!save) throw new Error("已打开候选图，但没有找到豆包官方「保存」按钮，豆包页面已保留");
+
+  const temporaryPath = uniqueDownloadPath(path.join(outputFolder, `${baseName}.download`));
+  const download = await captureOfficialDownload(win, temporaryPath,
+    item => /^image\/(?:png|jpeg|webp)(?:$|;)/i.test(item.getMimeType()) || /\.(?:png|jpe?g|webp)$/i.test(item.getFilename()),
+    async () => { await clickPoint(win, save.x, save.y); return true; },
+    async onStarted => {
+      const retry = await findSave();
+      if (retry && !onStarted()) await clickPoint(win, retry.x, retry.y);
+    });
+  const bytes = readFileSync(download.filePath);
+  const extension = bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" ? ".png"
+    : bytes.subarray(0, 3).toString("hex") === "ffd8ff" ? ".jpg"
+    : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? ".webp" : "";
+  const image = extension ? nativeImage.createFromBuffer(bytes) : nativeImage.createEmpty();
+  const { width, height } = image.getSize();
+  if (!extension || image.isEmpty() || width < 256 || height < 256) {
+    throw new Error("官方保存返回的图片无效或尺寸过小，未将其登记为候选图");
+  }
+  const filePath = uniqueDownloadPath(path.join(outputFolder, baseName + extension));
+  renameSync(download.filePath, filePath);
+  const hasWatermark = videoSourceHasWatermark(download.sourceUrl) ||
+    /image[_-]gen[_-]watermark|[?&](?:has_watermark|watermark)=1(?:&|$)/i.test(download.sourceUrl);
+  return { item: { sourceUrl: download.sourceUrl, filePath, hasWatermark }, width, height };
+}
+
 async function runOfficialDownloadAttempt(win: BrowserWindow, savePath: string) {
   if (existsSync(savePath)) unlinkSync(savePath);
+  return captureOfficialDownload(win, savePath,
+    item => /\.mp4$/i.test(item.getFilename()) || item.getMimeType().startsWith("video/"),
+    onStarted => clickOfficialDownloadControl(win, onStarted));
+}
+
+async function captureOfficialDownload(
+  win: BrowserWindow, savePath: string, accepts: (item: DownloadItem) => boolean,
+  click: (onStarted: () => boolean) => Promise<boolean>,
+  retryClick?: (onStarted: () => boolean) => Promise<void>
+) {
   const downloadSession = win.webContents.session;
   let started = false;
-  let listener: ((_event: Event, item: DownloadItem) => void) | null = null;
+  let listener: ((_event: Event, item: DownloadItem, contents: BrowserWindow["webContents"]) => void) | null = null;
   let timeout: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  const onStarted = () => started;
   const download = new Promise<{ sourceUrl: string; filePath: string }>((resolve, reject) => {
     timeout = setTimeout(() => {
       if (listener) downloadSession.removeListener("will-download", listener);
       reject(new Error("点击官方下载入口后 30 秒内没有收到下载任务，下载页已保留"));
     }, 30_000);
-    listener = (_event, item) => {
+    listener = (_event, item, contents) => {
+      if (contents !== win.webContents) return;
+      if (!accepts(item)) return;
+      if (listener) downloadSession.removeListener("will-download", listener);
       started = true;
       if (timeout) clearTimeout(timeout);
+      clearTimeout(retryTimer);
       item.setSavePath(savePath);
       item.once("done", (_doneEvent, state) => {
         if (state !== "completed") reject(new Error(`官方下载失败（${state}），下载页已保留`));
         else resolve({ sourceUrl: item.getURL(), filePath: savePath });
       });
     };
-    downloadSession.once("will-download", listener);
+    downloadSession.on("will-download", listener);
   });
-  if (!await clickOfficialDownloadControl(win, () => started)) {
+  void download.catch(() => undefined);
+  try {
+    if (!await click(onStarted)) {
+      throw new Error("没有识别到豆包官方下载入口，页面已保留");
+    }
+    if (retryClick && !started) {
+      retryTimer = setTimeout(() => {
+        if (!started && !win.isDestroyed()) void retryClick(onStarted).catch(() => undefined);
+      }, 5_000);
+    }
+    return await download;
+  } finally {
     if (timeout) clearTimeout(timeout);
+    clearTimeout(retryTimer);
     if (listener) downloadSession.removeListener("will-download", listener);
-    throw new Error("没有识别到豆包视频下载图标或“下载”提示，页面已保留");
   }
-  return download;
 }
 
 function uniqueDownloadPath(target: string) {

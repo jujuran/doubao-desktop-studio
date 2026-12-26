@@ -1,5 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { compareDoubaoVideoSettings, concreteDuration, doubaoAspectRatio, durationToSliderValue, isDoubaoVideoModeActive, normalizeComposerText, normalizedModelName, parseDoubaoImageAspectText, parseDoubaoVideoParameterText, parseExpectedVideoWaitMinutes, videoSourceHasWatermark } from "../src/doubao-video";
+import { newDoubaoAssistantReply, videoConfirmationKind } from "../src/doubao-video";
+
+describe("Doubao video confirmation", () => {
+  it("waits for a real conversation and a reply after the submission", () => {
+    const reply = { id: "new", selector: '[data-testid="receive_message"]', text: "是否确认生成视频？" };
+    const previous = [{ ...reply, id: "old" }];
+    const url = "https://www.doubao.com/chat/";
+    for (const suffix of ["create-image", "create-video", "local_123"]) {
+      expect(newDoubaoAssistantReply(url + suffix, [reply], [])).toBeUndefined();
+    }
+    expect(newDoubaoAssistantReply(url + "123", previous, previous)).toBeUndefined();
+    expect(newDoubaoAssistantReply(url + "123", [...previous, reply], previous)).toEqual(reply);
+  });
+
+  it("separates an explicit generation request from generation progress and safety verification", () => {
+    expect(videoConfirmationKind("是否确认开始生成本视频？")).toBe("generation");
+    expect(videoConfirmationKind("要我现在开始生成视频吗？")).toBe("generation");
+    expect(videoConfirmationKind("确认后，我再开始生成视频。")).toBe("generation");
+    expect(videoConfirmationKind("确认生成视频后已开始，预计等待 5 分钟")).toBeUndefined();
+    expect(videoConfirmationKind("请先完成人机验证，再确认生成视频？")).toBe("safety");
+  });
+});
 
 describe("Doubao video setting verification", () => {
   it("normalizes labels shown by Doubao", () => {
@@ -15,9 +37,16 @@ describe("Doubao video setting verification", () => {
   });
 
   it("parses the image aspect-ratio control", () => {
+    expect(parseDoubaoImageAspectText("自动比例")).toBe("自动");
     expect(parseDoubaoImageAspectText("比例 自动")).toBe("自动");
+    expect(parseDoubaoImageAspectText("比例 3:4")).toBe("3:4");
     expect(parseDoubaoImageAspectText("比例\n16:9")).toBe("16:9");
+    for (const ratio of ["3:4", "16:9", "4:3", "1:1", "9:16", "21:9"]) {
+      expect(parseDoubaoImageAspectText(ratio)).toBe(ratio);
+    }
     expect(parseDoubaoImageAspectText("自动")).toBeNull();
+    expect(parseDoubaoImageAspectText("16:9 · 8s")).toBeNull();
+    expect(parseDoubaoImageAspectText("视频比例 16:9")).toBeNull();
   });
 
   it("maps seconds to Doubao slider indexes from the current observed value", () => {
@@ -72,6 +101,8 @@ describe("Doubao video setting verification", () => {
     expect(videoSourceHasWatermark("https://v26-vdl.doubao.com/video.mp4?lr=unwatermarked")).toBe(false);
     expect(videoSourceHasWatermark("https://example.com/video_gen_watermark_dyn/video.mp4")).toBe(true);
     expect(videoSourceHasWatermark("https://example.com/video.mp4?lr=watermarked")).toBe(true);
+    expect(videoSourceHasWatermark("https://example.com/video.mp4?has_watermark=1")).toBe(true);
+    expect(videoSourceHasWatermark("https://example.com/video.mp4?has_watermark=0")).toBe(false);
     expect(videoSourceHasWatermark("https://example.com/video.mp4")).toBe(false);
   });
 

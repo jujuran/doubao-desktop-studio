@@ -17,6 +17,14 @@ export const VIDEO_MODEL_OPTIONS: readonly VideoModelOption[] = [
     aspectRatios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
   },
   {
+    value: "Seedance 2.5 Flash",
+    label: "Seedance 2.5 Flash",
+    durationMin: 4,
+    durationMax: 15,
+    supportsAdaptiveDuration: false,
+    aspectRatios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+  },
+  {
     value: "Seedance 2.0",
     label: "Seedance 2.0",
     durationMin: 4,
@@ -44,6 +52,10 @@ export const VIDEO_MODEL_OPTIONS: readonly VideoModelOption[] = [
 
 export const DEFAULT_VIDEO_MODEL =
   VIDEO_MODEL_OPTIONS.find((model) => model.value === "Seedance 2.0 mini") ?? VIDEO_MODEL_OPTIONS[0];
+
+export function findVideoModel(value: string) {
+  return VIDEO_MODEL_OPTIONS.find((model) => model.value.toLowerCase() === value.trim().toLowerCase());
+}
 
 export function durationOptions(model: VideoModelOption) {
   const fixedDurations = Array.from(

@@ -4,6 +4,7 @@ import {
   DEFAULT_VIDEO_MODEL,
   durationLabel,
   durationOptions,
+  findVideoModel,
   VIDEO_MODEL_OPTIONS
 } from "../src/video-options";
 
@@ -19,12 +20,14 @@ describe("video task options", () => {
   it("includes the current Seedance model family and applies model-specific limits", () => {
     expect(VIDEO_MODEL_OPTIONS.map((model) => model.value)).toEqual([
       "Seedance 2.5",
+      "Seedance 2.5 Flash",
       "Seedance 2.0",
       "Seedance 2.0 fast",
       "Seedance 2.0 mini"
     ]);
     expect(DEFAULT_VIDEO_MODEL.value).toBe("Seedance 2.0 mini");
-    expect(durationOptions(VIDEO_MODEL_OPTIONS[1]).at(-1)).toBe(15);
+    expect(durationOptions(findVideoModel("Seedance 2.0")!).at(-1)).toBe(15);
+    expect(findVideoModel("SEEDANCE 2.0 Fast")?.value).toBe("Seedance 2.0 fast");
   });
 
   it("uses friendly labels for adaptive values", () => {

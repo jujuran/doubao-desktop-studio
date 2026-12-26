@@ -1,4 +1,4 @@
-import { DEFAULT_VIDEO_MODEL, VIDEO_MODEL_OPTIONS } from "./video-options.js";
+import { DEFAULT_VIDEO_MODEL, findVideoModel } from "./video-options.js";
 import type { FirstFrameSource } from "../electron/contracts.js";
 
 export interface ImportedShot {
@@ -257,9 +257,7 @@ function normalizeShot(
   const videoPrompt = stringValue(pick(record, fieldAliases.videoPrompt));
   const requestedModel = stringValue(pick(record, fieldAliases.model));
   const modelExplicit = Boolean(requestedModel);
-  const model = VIDEO_MODEL_OPTIONS.some((item) => item.value === requestedModel)
-    ? requestedModel
-    : defaults.model;
+  const model = findVideoModel(requestedModel)?.value ?? defaults.model;
   const rawDuration = pick(record, fieldAliases.duration);
   const rawAspectRatio = pick(record, fieldAliases.aspectRatio);
   const duration = stringValue(rawDuration) === "" ? defaults.duration : normalizeDuration(rawDuration);
@@ -316,9 +314,7 @@ function normalizeFormatVersion(value: unknown) {
 
 function normalizeProjectDefaults(record: LooseRecord) {
   const requestedModel = stringValue(pick(record, projectFieldAliases.defaultModel));
-  const model = VIDEO_MODEL_OPTIONS.some((item) => item.value === requestedModel)
-    ? requestedModel
-    : DEFAULT_VIDEO_MODEL.value;
+  const model = findVideoModel(requestedModel)?.value ?? DEFAULT_VIDEO_MODEL.value;
   const durationValue = pick(record, projectFieldAliases.defaultDuration);
   const aspectValue = pick(record, projectFieldAliases.defaultAspectRatio);
   return {
